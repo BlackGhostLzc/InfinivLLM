@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python tests/test_phase1.py)",
+      "Bash(python tests/test_phase2.py)",
+      "Bash(python3 tests/test_phase5.py)"
+    ]
+  }
+}
