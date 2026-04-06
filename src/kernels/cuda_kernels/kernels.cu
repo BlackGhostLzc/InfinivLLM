@@ -13,6 +13,7 @@ highly optimized with shared memory, tensor cores, etc.
 */
 
 #include <cuda_runtime.h>
+#include <stdint.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -117,41 +118,45 @@ void rmsnorm_cuda(
 
 // ============================================================================
 // RoPE Kernel: Apply rotation matrices for positional encoding
-// Rotates pairs of features using precomputed cos/sin
+// Uses the half-split layout matching the CPU reference implementation:
+// (x[i], x[i + hidden_dim / 2]) are rotated together.
 // ============================================================================
 
 __global__ void rope_kernel(
-    const float* x, const float* cos_freqs, const float* sin_freqs,
-    float* y, int batch, int seq_len, int hidden_dim)
+    const float* x, const int64_t* position_ids,
+    float* y, int batch, int seq_len, int hidden_dim, float base)
 {
     int b = blockIdx.z;
     int s = blockIdx.y;
     int d = blockIdx.x * blockDim.x + threadIdx.x;
 
-    if (b >= batch || s >= seq_len || d >= hidden_dim / 2) return;
+    int half_dim = hidden_dim / 2;
+    if (b >= batch || s >= seq_len || d >= half_dim) return;
 
-    int idx = (b * seq_len + s) * hidden_dim + d * 2;
-    int freq_idx = s * (hidden_dim / 2) + d;
-
-    float x0 = x[idx];
-    float x1 = x[idx + 1];
-    float cos_val = cos_freqs[freq_idx];
-    float sin_val = sin_freqs[freq_idx];
+    int base_idx = (b * seq_len + s) * hidden_dim;
+    float position = static_cast<float>(position_ids[s]);
+    float exponent = (2.0f * d) / hidden_dim;
+    float inv_freq = powf(base, -exponent);
+    float angle = position * inv_freq;
+    float x0 = x[base_idx + d];
+    float x1 = x[base_idx + d + half_dim];
+    float cos_val = cosf(angle);
+    float sin_val = sinf(angle);
 
     // Apply 2D rotation matrix
-    y[idx] = x0 * cos_val - x1 * sin_val;
-    y[idx + 1] = x0 * sin_val + x1 * cos_val;
+    y[base_idx + d] = x0 * cos_val - x1 * sin_val;
+    y[base_idx + d + half_dim] = x1 * cos_val + x0 * sin_val;
 }
 
 void rope_cuda(
-    const float* d_x, const float* d_cos_freqs, const float* d_sin_freqs,
-    float* d_y, int batch, int seq_len, int hidden_dim)
+    const float* d_x, const int64_t* d_position_ids,
+    float* d_y, int batch, int seq_len, int hidden_dim, float base)
 {
     dim3 blockDim(256);
     dim3 gridDim((hidden_dim / 2 + blockDim.x - 1) / blockDim.x, seq_len, batch);
 
-    rope_kernel<<<gridDim, blockDim>>>(d_x, d_cos_freqs, d_sin_freqs, d_y,
-                                       batch, seq_len, hidden_dim);
+    rope_kernel<<<gridDim, blockDim>>>(d_x, d_position_ids, d_y,
+                                       batch, seq_len, hidden_dim, base);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -164,8 +169,8 @@ __global__ void swiglu_kernel(
     const float* bias, float* y,
     int batch, int in_features, int out_features)
 {
-    int b = blockIdx.x;
-    int o = threadIdx.x;
+    int o = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
 
     if (b >= batch || o >= out_features) return;
 
@@ -193,10 +198,11 @@ void swiglu_cuda(
     const float* d_bias, float* d_y,
     int batch, int in_features, int out_features)
 {
-    for (int b = 0; b < batch; b++) {
-        swiglu_kernel<<<1, out_features>>>(d_x, d_gate_weight, d_up_weight,
-                                           d_bias, d_y, batch, in_features, out_features);
-    }
+    dim3 blockDim(BLOCK_SIZE);
+    dim3 gridDim((out_features + blockDim.x - 1) / blockDim.x, batch);
+
+    swiglu_kernel<<<gridDim, blockDim>>>(d_x, d_gate_weight, d_up_weight,
+                                         d_bias, d_y, batch, in_features, out_features);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -216,35 +222,52 @@ __global__ void softmax_kernel(
     int start_idx = (b * seq_len + q) * kv_len;
 
     // Find max for numerical stability
-    float max_val = -1e9f;
+    float max_val = -INFINITY;
     for (int k = threadIdx.x; k < kv_len; k += blockDim.x) {
         max_val = fmaxf(max_val, scores[start_idx + k]);
     }
 
-    __shared__ float shared_max;
-    if (threadIdx.x == 0) shared_max = max_val;
+    __shared__ float shared_max[BLOCK_SIZE];
+    shared_max[threadIdx.x] = max_val;
     __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            shared_max[threadIdx.x] = fmaxf(
+                shared_max[threadIdx.x],
+                shared_max[threadIdx.x + stride]
+            );
+        }
+        __syncthreads();
+    }
+
+    float row_max = shared_max[0];
 
     // Compute exp and sum
     float sum_exp = 0.0f;
     for (int k = threadIdx.x; k < kv_len; k += blockDim.x) {
-        float exp_val = expf(scores[start_idx + k] - shared_max);
+        float exp_val = expf(scores[start_idx + k] - row_max);
         weights[start_idx + k] = exp_val;
         sum_exp += exp_val;
     }
 
     // Reduce sum_exp
-    __shared__ float shared_sum;
-    __syncthreads();
-    if (threadIdx.x == 0) shared_sum = 0.0f;
+    __shared__ float shared_sum[BLOCK_SIZE];
+    shared_sum[threadIdx.x] = sum_exp;
     __syncthreads();
 
-    atomicAdd(&shared_sum, sum_exp);
-    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            shared_sum[threadIdx.x] += shared_sum[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+
+    float row_sum = shared_sum[0];
 
     // Normalize
     for (int k = threadIdx.x; k < kv_len; k += blockDim.x) {
-        weights[start_idx + k] /= shared_sum;
+        weights[start_idx + k] /= row_sum;
     }
 }
 
@@ -267,35 +290,35 @@ void softmax_cuda(
 __global__ void attention_kernel(
     const float* Q, const float* K, const float* V,
     const float* attn_weights, float* output,
-    int batch, int seq_len, int kv_len, int d_k)
+    int batch, int seq_len, int kv_len, int d_v)
 {
     int b = blockIdx.z;
     int q = blockIdx.y;
     int d = blockIdx.x * blockDim.x + threadIdx.x;
 
-    if (b >= batch || q >= seq_len || d >= d_k) return;
+    if (b >= batch || q >= seq_len || d >= d_v) return;
 
     float sum = 0.0f;
     for (int k = 0; k < kv_len; k++) {
         int weight_idx = (b * seq_len + q) * kv_len + k;
-        int v_idx = (b * kv_len + k) * d_k + d;
+        int v_idx = (b * kv_len + k) * d_v + d;
         sum += attn_weights[weight_idx] * V[v_idx];
     }
 
-    int out_idx = (b * seq_len + q) * d_k + d;
+    int out_idx = (b * seq_len + q) * d_v + d;
     output[out_idx] = sum;
 }
 
 void attention_cuda(
     const float* d_Q, const float* d_K, const float* d_V,
     const float* d_attn_weights, float* d_output,
-    int batch, int seq_len, int kv_len, int d_k)
+    int batch, int seq_len, int kv_len, int d_v)
 {
     dim3 blockDim(256);
-    dim3 gridDim((d_k + blockDim.x - 1) / blockDim.x, seq_len, batch);
+    dim3 gridDim((d_v + blockDim.x - 1) / blockDim.x, seq_len, batch);
 
     attention_kernel<<<gridDim, blockDim>>>(d_Q, d_K, d_V, d_attn_weights,
-                                            d_output, batch, seq_len, kv_len, d_k);
+                                            d_output, batch, seq_len, kv_len, d_v);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -333,5 +356,146 @@ void matmul_attention_cuda(
 
     matmul_attention_kernel<<<gridDim, blockDim>>>(d_Q, d_K, d_scores,
                                                    scale, batch, seq_len, kv_len, d_k);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ============================================================================
+// Utility kernels for resident tensor transforms
+// ============================================================================
+
+__global__ void add_broadcast_kernel(
+    const float* A, const float* B, float* C, int numel,
+    int o0, int o1, int o2, int o3,
+    int a0, int a1, int a2, int a3,
+    int as0, int as1, int as2, int as3,
+    int b0, int b1, int b2, int b3,
+    int bs0, int bs1, int bs2, int bs3)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= numel) return;
+
+    int dims[4] = {o0, o1, o2, o3};
+    int coords[4] = {0, 0, 0, 0};
+    int tmp = idx;
+
+    for (int i = 3; i >= 0; --i) {
+        coords[i] = tmp % dims[i];
+        tmp /= dims[i];
+    }
+
+    int a_idx =
+        ((a0 == 1 ? 0 : coords[0]) * as0) +
+        ((a1 == 1 ? 0 : coords[1]) * as1) +
+        ((a2 == 1 ? 0 : coords[2]) * as2) +
+        ((a3 == 1 ? 0 : coords[3]) * as3);
+
+    int b_idx =
+        ((b0 == 1 ? 0 : coords[0]) * bs0) +
+        ((b1 == 1 ? 0 : coords[1]) * bs1) +
+        ((b2 == 1 ? 0 : coords[2]) * bs2) +
+        ((b3 == 1 ? 0 : coords[3]) * bs3);
+
+    C[idx] = A[a_idx] + B[b_idx];
+}
+
+void add_broadcast_cuda(
+    const float* d_A, const float* d_B, float* d_C, int numel,
+    int o0, int o1, int o2, int o3,
+    int a0, int a1, int a2, int a3,
+    int as0, int as1, int as2, int as3,
+    int b0, int b1, int b2, int b3,
+    int bs0, int bs1, int bs2, int bs3)
+{
+    dim3 blockDim(BLOCK_SIZE);
+    dim3 gridDim((numel + blockDim.x - 1) / blockDim.x);
+
+    add_broadcast_kernel<<<gridDim, blockDim>>>(
+        d_A, d_B, d_C, numel,
+        o0, o1, o2, o3,
+        a0, a1, a2, a3,
+        as0, as1, as2, as3,
+        b0, b1, b2, b3,
+        bs0, bs1, bs2, bs3
+    );
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void transpose_kernel(
+    const float* input, float* output, int numel,
+    int o0, int o1, int o2, int o3,
+    int is0, int is1, int is2, int is3,
+    int ax0, int ax1, int ax2, int ax3)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= numel) return;
+
+    int dims[4] = {o0, o1, o2, o3};
+    int coords[4] = {0, 0, 0, 0};
+    int input_coords[4] = {0, 0, 0, 0};
+    int tmp = idx;
+
+    for (int i = 3; i >= 0; --i) {
+        coords[i] = tmp % dims[i];
+        tmp /= dims[i];
+    }
+
+    input_coords[ax0] = coords[0];
+    input_coords[ax1] = coords[1];
+    input_coords[ax2] = coords[2];
+    input_coords[ax3] = coords[3];
+
+    int input_idx =
+        input_coords[0] * is0 +
+        input_coords[1] * is1 +
+        input_coords[2] * is2 +
+        input_coords[3] * is3;
+
+    output[idx] = input[input_idx];
+}
+
+void transpose_cuda(
+    const float* d_input, float* d_output, int numel,
+    int o0, int o1, int o2, int o3,
+    int is0, int is1, int is2, int is3,
+    int ax0, int ax1, int ax2, int ax3)
+{
+    dim3 blockDim(BLOCK_SIZE);
+    dim3 gridDim((numel + blockDim.x - 1) / blockDim.x);
+
+    transpose_kernel<<<gridDim, blockDim>>>(
+        d_input, d_output, numel,
+        o0, o1, o2, o3,
+        is0, is1, is2, is3,
+        ax0, ax1, ax2, ax3
+    );
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void embedding_lookup_kernel(
+    const float* weights, const int64_t* indices, float* output,
+    int num_indices, int hidden_dim)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = num_indices * hidden_dim;
+    if (idx >= total) return;
+
+    int row = idx / hidden_dim;
+    int col = idx % hidden_dim;
+    int64_t token_id = indices[row];
+
+    output[idx] = weights[token_id * hidden_dim + col];
+}
+
+void embedding_lookup_cuda(
+    const float* d_weights, const int64_t* d_indices, float* d_output,
+    int num_indices, int hidden_dim)
+{
+    int total = num_indices * hidden_dim;
+    dim3 blockDim(BLOCK_SIZE);
+    dim3 gridDim((total + blockDim.x - 1) / blockDim.x);
+
+    embedding_lookup_kernel<<<gridDim, blockDim>>>(
+        d_weights, d_indices, d_output, num_indices, hidden_dim
+    );
     CUDA_CHECK(cudaGetLastError());
 }

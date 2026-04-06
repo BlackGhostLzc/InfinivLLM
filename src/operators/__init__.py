@@ -1,8 +1,9 @@
 """
-Optimized CPU operator implementations for core LLM layers.
+Operator implementations and backend registration for nanovLLM.
 
-These serve as reference implementations and will be complemented by
-CUDA kernels in Phase 2 (with numerical equivalence tests).
+CPU implementations serve as the reference path. When the custom CUDA
+extension is available, matching CUDA kernels are also registered with the
+dispatcher for transparent device-based routing.
 """
 
 import numpy as np
@@ -217,9 +218,14 @@ def register_all_backends(dispatcher) -> None:
     """
     Register all backend implementations with the dispatcher.
 
-    Currently only CPU. Phase 2 will add CUDA kernels.
-
     Args:
         dispatcher: Dispatcher instance
     """
     register_cpu_ops_core(dispatcher)
+
+    try:
+        from src.operators.cuda_ops import register_cuda_ops
+    except ImportError:
+        return
+
+    register_cuda_ops(dispatcher)

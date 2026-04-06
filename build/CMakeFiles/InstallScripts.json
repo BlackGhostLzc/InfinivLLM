@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/lzc/llm-project/InfinivLLM/build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

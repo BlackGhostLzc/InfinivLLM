@@ -6,6 +6,7 @@ This script loads the actual Qwen-1.5B model with REAL weights and performs
 true inference (not simulation).
 """
 
+import argparse
 import sys
 from pathlib import Path
 import json
@@ -20,11 +21,36 @@ from src.model import Qwen2Config, Qwen2ForCausalLM
 from src.weights import SafetensorsLoader, WeightValidator
 from src.generation import SamplingUtility
 from src.tensor import Tensor
+from src import cuda_backend
 
 from transformers import AutoTokenizer
 
 
-def load_model_with_real_weights(model_dir):
+def normalize_device(device: str) -> str:
+    """Normalize CLI device strings to internal device names."""
+    device = device.strip().lower()
+    if device == "cuda":
+        return "cuda:0"
+    return device
+
+
+def validate_device(device: str) -> str:
+    """Validate and normalize the requested inference device."""
+    device = normalize_device(device)
+    if device == "cpu":
+        return device
+
+    if device.startswith("cuda"):
+        if not cuda_backend.CUDA_AVAILABLE:
+            raise RuntimeError(
+                "CUDA backend is not available. Build nanovllm_cuda or run with --device cpu."
+            )
+        return device
+
+    raise ValueError(f"Unsupported device '{device}'. Use 'cpu' or 'cuda[:index]'.")
+
+
+def load_model_with_real_weights(model_dir, device: str):
     """Load the actual Qwen2 model with REAL weights from checkpoint."""
     print(f"🔄 Loading model from {model_dir}...")
 
@@ -91,6 +117,10 @@ def load_model_with_real_weights(model_dir):
     except Exception as e:
         print(f"     ⚠️  Tokenizer loading failed")
 
+    print(f"\n  🚚 Moving model to {device}...")
+    model.to_device(device)
+    print(f"     ✓ Model ready on {device}")
+
     return model, config, tokenizer, validation
 
 
@@ -131,14 +161,29 @@ def token_id_to_text(token_id, tokenizer):
         return f"<token_{token_id}>"
 
 
-def complete_qa_with_real_weights():
+def parse_args():
+    """Parse command-line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Run complete Q&A inference with real model weights on CPU or GPU."
+    )
+    parser.add_argument(
+        "--device",
+        default="cuda:0",
+        help="Inference device: 'cpu', 'cuda', or 'cuda:<index>' (default: cuda:0)",
+    )
+    return parser.parse_args()
+
+
+def complete_qa_with_real_weights(device: str):
     """Complete Q&A demonstration using REAL model weights."""
     model_dir = "/home/lzc/models/DeepSeek-R1-Distill-Qwen-1.5B"
+    device = validate_device(device)
 
     print("\n" + "=" * 100)
     print(" " * 20 + "🚀 nanovLLM - 真实权重推理演示")
     print(" " * 15 + "Complete Q&A Demo with REAL Model Weights Inference")
     print("=" * 100)
+    print(f"推理设备 (Inference Device): {device}")
 
     # Initialize
     register_all_backends(dispatcher)
@@ -147,7 +192,10 @@ def complete_qa_with_real_weights():
     try:
         print("\n📦 Step 1: Loading Model with REAL Weights")
         print("-" * 100)
-        model, config, tokenizer, weight_validation = load_model_with_real_weights(model_dir)
+        model, config, tokenizer, weight_validation = load_model_with_real_weights(
+            model_dir,
+            device=device,
+        )
     except Exception as e:
         print(f"\n❌ Model loading failed: {e}")
         import traceback
@@ -161,6 +209,7 @@ def complete_qa_with_real_weights():
     print(f"   ├─ Attention Heads: {config.num_attention_heads}")
     print(f"   ├─ KV Heads: {config.num_key_value_heads}")
     print(f"   ├─ Transformer Layers: {config.num_hidden_layers}")
+    print(f"   ├─ Inference Device: {device}")
     print(f"   └─ Total Parameters: {model.get_num_parameters():,}")
 
     # Example questions
@@ -315,7 +364,8 @@ def complete_qa_with_real_weights():
 
 if __name__ == "__main__":
     try:
-        complete_qa_with_real_weights()
+        args = parse_args()
+        complete_qa_with_real_weights(args.device)
         print("\n✅ 真实权重推理演示完成! (Demo with real weights completed successfully!)\n")
     except Exception as e:
         print(f"\n❌ Error: {e}")

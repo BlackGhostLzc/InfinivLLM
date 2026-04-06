@@ -18,6 +18,7 @@ set(SOURCES
 
 # Create the extension module
 pybind11_add_module(nanovllm_cuda ${SOURCES})
+target_include_directories(nanovllm_cuda PRIVATE ${CUDA_INCLUDE_DIRS})
 
 # Link CUDA runtime
 target_link_libraries(nanovllm_cuda PRIVATE ${CUDA_LIBRARIES})

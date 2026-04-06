@@ -75,6 +75,12 @@ class Parameter:
         """Convert parameter to Tensor for operations."""
         return Tensor(self.data, dtype=self.dtype, device=self.device)
 
+    def to_device(self, device: str) -> 'Parameter':
+        """Move parameter storage to a different device."""
+        self.data = self.to_tensor().to(device).data
+        self.device = device
+        return self
+
     def __repr__(self) -> str:
         return f"Parameter({self.name}, shape={self.shape}, dtype={self.dtype.__name__})"
 
@@ -225,12 +231,7 @@ class Qwen2Attention:
 
         # Reshape: (..., seq_len, hidden) -> (..., seq_len, num_heads, head_dim)
         new_shape = tuple(batch_shape) + (seq_len, num_heads, head_dim)
-        reshaped = Tensor(
-            tensor.data.reshape(new_shape),
-            dtype=tensor.dtype,
-            device=tensor.device
-        )
-        return reshaped
+        return tensor.reshape(new_shape)
 
     def _apply_rope(
         self,
@@ -258,16 +259,15 @@ class Qwen2Attention:
 
         # Reshape to per-head: (batch, seq, num_heads, head_dim)
         # -> (batch * num_heads, seq, head_dim)
-        reshaped = tensor.data.reshape(batch, seq_len, num_heads, head_dim)
-        reshaped = reshaped.transpose(0, 2, 1, 3).reshape(batch * num_heads, seq_len, head_dim)
-
-        tensor_reshaped = Tensor(reshaped, dtype=tensor.dtype, device=tensor.device)
+        tensor_reshaped = tensor.reshape(batch, seq_len, num_heads, head_dim)
+        tensor_reshaped = tensor_reshaped.transpose((0, 2, 1, 3))
+        tensor_reshaped = tensor_reshaped.reshape(batch * num_heads, seq_len, head_dim)
         roped = dispatcher.dispatch('rope', tensor_reshaped, position_ids, dim=head_dim)
 
         # Reshape back to (batch, seq, num_heads * head_dim)
-        result = roped.data.reshape(batch, num_heads, seq_len, head_dim)
-        result = result.transpose(0, 2, 1, 3).reshape(batch, seq_len, hidden)
-        return Tensor(result, dtype=tensor.dtype, device=tensor.device)
+        result = roped.reshape(batch, num_heads, seq_len, head_dim)
+        result = result.transpose((0, 2, 1, 3)).reshape(batch, seq_len, hidden)
+        return result
 
     def forward(
         self,
@@ -295,14 +295,14 @@ class Qwen2Attention:
         # Project to Q, K, V
         # (batch, seq_len, hidden) @ (hidden, hidden) = (batch, seq_len, hidden)
         q = dispatcher.dispatch('matmul', hidden_states, self.q_proj.to_tensor())
-        q = Tensor(q.data + self.q_proj_bias.data, dtype=q.dtype, device=q.device)
+        q = q + self.q_proj_bias.to_tensor()
 
         # (batch, seq_len, hidden) @ (hidden, kv_size) = (batch, seq_len, kv_size)
         kv_size = self.num_key_value_heads * self.head_dim
         k = dispatcher.dispatch('matmul', hidden_states, self.k_proj.to_tensor())
-        k = Tensor(k.data + self.k_proj_bias.data, dtype=k.dtype, device=k.device)
+        k = k + self.k_proj_bias.to_tensor()
         v = dispatcher.dispatch('matmul', hidden_states, self.v_proj.to_tensor())
-        v = Tensor(v.data + self.v_proj_bias.data, dtype=v.dtype, device=v.device)
+        v = v + self.v_proj_bias.to_tensor()
 
         # Apply RoPE to Q and K (per-head, with dim=head_dim)
         q = self._apply_rope(q, position_ids, self.num_attention_heads)
@@ -312,35 +312,31 @@ class Qwen2Attention:
         if kv_cache is not None:
             k_cache, v_cache = kv_cache
             # Concatenate with cached KV
-            k = Tensor(
-                np.concatenate([k_cache.data, k.data], axis=1),
-                dtype=k.dtype,
-                device=k.device
-            )
-            v = Tensor(
-                np.concatenate([v_cache.data, v.data], axis=1),
-                dtype=v.dtype,
-                device=v.device
-            )
+            k = Tensor.concat([k_cache, k], axis=1)
+            v = Tensor.concat([v_cache, v], axis=1)
 
         # Reshape Q, K, V for multi-head attention
         # (batch, seq_len, hidden) -> (batch, seq_len, num_heads, head_dim)
-        q_shape = q.data.reshape(batch_size, seq_len, self.num_attention_heads, self.head_dim)
-        k_shape = k.data.reshape(batch_size, -1, self.num_key_value_heads, self.head_dim)
-        v_shape = v.data.reshape(batch_size, -1, self.num_key_value_heads, self.head_dim)
+        q_shape = q.reshape(batch_size, seq_len, self.num_attention_heads, self.head_dim)
+        k_shape = k.reshape(batch_size, -1, self.num_key_value_heads, self.head_dim)
+        v_shape = v.reshape(batch_size, -1, self.num_key_value_heads, self.head_dim)
 
         # For multi-head attention, reshape into (batch * num_heads, seq_len, head_dim)
         # This allows us to use the 3D attention operator
         batch_size_expanded = batch_size * self.num_attention_heads
         k_len = k_shape.shape[1]
 
-        q_mh = q_shape.transpose(0, 2, 1, 3).reshape(batch_size_expanded, seq_len, self.head_dim)
+        q_mh_tensor = q_shape.transpose((0, 2, 1, 3)).reshape(
+            batch_size_expanded,
+            seq_len,
+            self.head_dim,
+        )
 
         # For K and V, reshape by key-value heads
-        k_mh_base = k_shape.transpose(0, 2, 1, 3).reshape(
+        k_mh_base = k_shape.transpose((0, 2, 1, 3)).reshape(
             batch_size * self.num_key_value_heads, k_len, self.head_dim
         )
-        v_mh_base = v_shape.transpose(0, 2, 1, 3).reshape(
+        v_mh_base = v_shape.transpose((0, 2, 1, 3)).reshape(
             batch_size * self.num_key_value_heads, k_len, self.head_dim
         )
 
@@ -348,16 +344,11 @@ class Qwen2Attention:
         if self.num_key_value_heads < self.num_attention_heads:
             # Repeat K and V to match number of query heads
             repeat_factor = self.num_attention_heads // self.num_key_value_heads
-            k_mh = np.repeat(k_mh_base, repeat_factor, axis=0)
-            v_mh = np.repeat(v_mh_base, repeat_factor, axis=0)
+            k_mh_tensor = k_mh_base.repeat_interleave(repeat_factor, axis=0)
+            v_mh_tensor = v_mh_base.repeat_interleave(repeat_factor, axis=0)
         else:
-            k_mh = k_mh_base
-            v_mh = v_mh_base
-
-        # Wrap in tensors for dispatcher
-        q_mh_tensor = Tensor(q_mh, dtype=q.dtype, device=q.device)
-        k_mh_tensor = Tensor(k_mh, dtype=k.dtype, device=k.device)
-        v_mh_tensor = Tensor(v_mh, dtype=v.dtype, device=v.device)
+            k_mh_tensor = k_mh_base
+            v_mh_tensor = v_mh_base
 
         # Compute attention
         attn_output_mh = dispatcher.dispatch(
@@ -370,13 +361,12 @@ class Qwen2Attention:
         )
 
         # Reshape back to (batch, seq_len, num_heads, head_dim) then flatten to (batch, seq_len, hidden_size)
-        attn_shape = attn_output_mh.data.reshape(
+        attn_shape = attn_output_mh.reshape(
             batch_size, self.num_attention_heads, seq_len, self.head_dim
-        ).transpose(0, 2, 1, 3)  # (batch, seq_len, num_heads, head_dim)
+        ).transpose((0, 2, 1, 3))  # (batch, seq_len, num_heads, head_dim)
 
         # Flatten back to 3D: (batch, seq_len, hidden_size)
-        attn_flattened = attn_shape.reshape(batch_size, seq_len, -1)
-        attn_tensor = Tensor(attn_flattened, dtype=attn_output_mh.dtype, device=attn_output_mh.device)
+        attn_tensor = attn_shape.reshape(batch_size, seq_len, -1)
 
         # Output projection: (batch, seq_len, hidden_size) @ (hidden_size, hidden_size)
         output = dispatcher.dispatch('matmul', attn_tensor, self.o_proj.to_tensor())
@@ -538,21 +528,13 @@ class Qwen2Block:
             attention_mask=attention_mask,
             kv_cache=kv_cache,
         )
-        hidden_states = Tensor(
-            residual.data + attn_output.data,
-            dtype=residual.dtype,
-            device=residual.device
-        )
+        hidden_states = residual + attn_output
 
         # Feed-forward with residual
         residual = hidden_states
         hidden_states = self.post_attention_layernorm.forward(hidden_states)
         mlp_output = self.mlp.forward(hidden_states)
-        hidden_states = Tensor(
-            residual.data + mlp_output.data,
-            dtype=residual.dtype,
-            device=residual.device
-        )
+        hidden_states = residual + mlp_output
 
         return hidden_states, new_kv_cache
 
@@ -642,14 +624,15 @@ class Qwen2ForCausalLM:
         if position_ids is None:
             position_ids = Tensor(
                 np.arange(seq_len, dtype=np.int64),
+                dtype=np.int64,
                 device=self.device
             )
 
         # Token embedding lookup (index into embedding table)
         # input_ids: (batch, seq_len) -> hidden_states: (batch, seq_len, hidden_size)
-        token_indices = input_ids.data.astype(np.int64)  # Ensure indices are int64
-        hidden_states_data = self.embed_tokens.data[token_indices]  # Index lookup
-        hidden_states = Tensor(hidden_states_data, dtype=self.embed_tokens.dtype, device=self.device)
+        if input_ids.dtype != np.int64:
+            input_ids = input_ids.astype(np.int64)
+        hidden_states = Tensor.embedding_lookup(self.embed_tokens.to_tensor(), input_ids)
 
         # Compute causal attention mask for autoregressive generation
         if attention_mask is None and seq_len > 1:
@@ -727,8 +710,7 @@ class Qwen2ForCausalLM:
             Self (for chaining)
         """
         # Update device for all parameters
-        self.embed_tokens.device = device
-        self.embed_tokens.data = self.embed_tokens.to_tensor().to(device).data
+        self.embed_tokens.to_device(device)
 
         for layer in self.layers:
             layer.self_attn.device = device
@@ -737,26 +719,26 @@ class Qwen2ForCausalLM:
             layer.post_attention_layernorm.device = device
 
             # Update attention parameters
-            layer.self_attn.q_proj.device = device
-            layer.self_attn.k_proj.device = device
-            layer.self_attn.v_proj.device = device
-            layer.self_attn.o_proj.device = device
-            layer.self_attn.q_proj_bias.device = device
-            layer.self_attn.k_proj_bias.device = device
-            layer.self_attn.v_proj_bias.device = device
+            layer.self_attn.q_proj.to_device(device)
+            layer.self_attn.k_proj.to_device(device)
+            layer.self_attn.v_proj.to_device(device)
+            layer.self_attn.o_proj.to_device(device)
+            layer.self_attn.q_proj_bias.to_device(device)
+            layer.self_attn.k_proj_bias.to_device(device)
+            layer.self_attn.v_proj_bias.to_device(device)
 
             # Update MLP parameters
-            layer.mlp.gate_proj.device = device
-            layer.mlp.up_proj.device = device
-            layer.mlp.down_proj.device = device
+            layer.mlp.gate_proj.to_device(device)
+            layer.mlp.up_proj.to_device(device)
+            layer.mlp.down_proj.to_device(device)
 
             # Update norm parameters
-            layer.input_layernorm.weight.device = device
-            layer.post_attention_layernorm.weight.device = device
+            layer.input_layernorm.weight.to_device(device)
+            layer.post_attention_layernorm.weight.to_device(device)
 
         self.norm.device = device
-        self.norm.weight.device = device
-        self.lm_head.device = device
+        self.norm.weight.to_device(device)
+        self.lm_head.to_device(device)
         self.device = device
 
         return self
